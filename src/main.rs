@@ -563,8 +563,34 @@ fn daemonize() -> Result<()> {
         .filter(|a| a != "--daemon")
         .collect();
 
+    // Like the unix version's /dev/null redirect: the detached child must not
+    // hold the parent's stdout/stderr, or a caller capturing the output (e.g.
+    // `$(iroh-webproxy server --daemon)`) would wait until the daemon exits.
+    // Redirecting to null is not enough by itself: CreateProcess inherits every
+    // inheritable handle, so also make our own std handles non-inheritable.
+    {
+        type Handle = *mut core::ffi::c_void;
+        const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+        const HANDLE_FLAG_INHERIT: u32 = 1;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(n: u32) -> Handle;
+            fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
+        }
+        for n in STD_HANDLES {
+            unsafe {
+                let h = GetStdHandle(n);
+                if !h.is_null() && h as isize != -1 {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
     std::process::Command::new(exe)
         .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
         .spawn()?;
 
