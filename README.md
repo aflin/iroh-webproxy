@@ -246,7 +246,7 @@ Enable HTTPS by providing exactly one of:
 | Option | Description |
 |--------|-------------|
 | `--self-sign` | Generate a self-signed certificate (clients need `-k` with curl) |
-| `--letsencrypt <DOMAIN>` | Load certs from `/etc/letsencrypt/live/<DOMAIN>/` |
+| `--letsencrypt <DOMAIN>` | Load certs from `/etc/letsencrypt/live/<DOMAIN>/` (that path does not exist on Windows; use `--tls-cert` and `--tls-key` there) |
 | `--tls-cert <PATH> --tls-key <PATH>` | Load certificate and key from PEM files |
 
 When TLS is enabled, the client listens on both the HTTP port and the HTTPS port.
@@ -271,6 +271,23 @@ http://<nodeId>.iroh.example.com:8080/
 When using `--self-sign` with a custom host suffix, the generated certificate
 automatically includes `*.<suffix>` as a SAN. For production use, provide a
 real wildcard certificate via `--letsencrypt` or `--tls-cert`/`--tls-key`.
+
+## Headers added for the backend
+
+The client adds two headers so that the backend can rebuild the URL the
+browser used:
+
+| Header | Value |
+|--------|-------|
+| `X-Forwarded-Proto` | `http` or `https`, as the browser connected to the client |
+| `X-Forwarded-Host` | the `Host` header the browser sent |
+
+They are added to the first request of each browser connection only. The
+client does not parse the requests that follow on a kept-alive connection;
+it passes them through unchanged. Both values are the same for every request
+of a connection, so a backend that needs them for later requests should
+remember them per connection, or the backend's own front end (for example a
+reverse proxy in front of it) should set them.
 
 ## Daemon mode
 
@@ -328,7 +345,9 @@ DNS record, as those users are trusting the client proxy operator.
 
 The server's secret key is stored as a hex string in a plain text file
 (`.iroh-webproxy-secret-key`). On Unix the file is created with `0600`
-permissions (owner-only read/write), but if the file is compromised an attacker
+permissions (owner-only read/write). On Windows the file's access list is
+reduced to its owner (through `icacls`; if that fails the file keeps
+the permissions of its directory). If the file is compromised an attacker
 could impersonate the server with the same node ID. Use `--no-key-save` to
 avoid writing the key to disk, or store it in a more secure location and pass
 it via `--secret-key` or `--key-file`.

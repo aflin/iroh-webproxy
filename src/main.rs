@@ -68,7 +68,8 @@ enum Command {
         #[arg(long)]
         self_sign: bool,
 
-        /// Load TLS certs from /etc/letsencrypt/live/<DOMAIN>/
+        /// Load TLS certs from /etc/letsencrypt/live/<DOMAIN>/ (not on Windows:
+        /// use --tls-cert and --tls-key there)
         #[arg(long, value_name = "DOMAIN")]
         letsencrypt: Option<String>,
 
@@ -206,12 +207,15 @@ fn main() -> Result<()> {
             daemon,
             pidfile,
         } => {
-            let sk = transport::load_secret_key(secret_key.as_deref())?;
+            let sk = match inherited_daemon_key()? {
+                Some(k) => k,
+                None => transport::load_secret_key(secret_key.as_deref())?,
+            };
             println!("{}", sk.public());
             std::io::stdout().flush()?;
 
             if daemon {
-                daemonize()?;
+                daemonize(&sk)?;
             }
 
             if let Some(ref path) = pidfile {
@@ -299,7 +303,11 @@ fn main() -> Result<()> {
                 .as_deref()
                 .unwrap_or(transport::DEFAULT_KEY_FILE);
 
-            let sk = if let Some(ref key_arg) = secret_key {
+            let inherited = inherited_daemon_key()?;
+            let was_inherited = inherited.is_some();
+            let sk = if let Some(k) = inherited {
+                k
+            } else if let Some(ref key_arg) = secret_key {
                 transport::load_secret_key(Some(key_arg))?
             } else if !no_key_load && std::path::Path::new(key_path).exists() {
                 transport::load_secret_key_file(key_path)?
@@ -307,7 +315,8 @@ fn main() -> Result<()> {
                 iroh::SecretKey::generate()
             };
 
-            if !no_key_save {
+            // An inherited key was already saved by the process that started us.
+            if !no_key_save && !was_inherited {
                 transport::save_secret_key(&sk, key_path)?;
             }
 
@@ -315,7 +324,7 @@ fn main() -> Result<()> {
             std::io::stdout().flush()?;
 
             if daemon {
-                daemonize()?;
+                daemonize(&sk)?;
             }
 
             if let Some(ref path) = pidfile {
@@ -513,8 +522,30 @@ fn write_pidfile(path: &str) -> Result<()> {
 }
 
 /// Double-fork to detach from terminal and become a proper daemon.
+/// Environment variable that carries the secret key from the process the
+/// user started to the detached one on Windows (see `daemonize`).
+#[cfg(windows)]
+const DAEMON_KEY_ENV: &str = "IROH_WEBPROXY_DAEMON_KEY";
+
+/// The key handed over by the process that started this daemon, if any.
+#[cfg(windows)]
+fn inherited_daemon_key() -> Result<Option<iroh::SecretKey>> {
+    match std::env::var(DAEMON_KEY_ENV) {
+        Ok(hex) => {
+            std::env::remove_var(DAEMON_KEY_ENV);
+            Ok(Some(transport::load_secret_key(Some(hex.trim()))?))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 #[cfg(unix)]
-fn daemonize() -> Result<()> {
+fn inherited_daemon_key() -> Result<Option<iroh::SecretKey>> {
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn daemonize(_sk: &iroh::SecretKey) -> Result<()> {
     unsafe {
         // First fork — parent exits, child continues
         match libc::fork() {
@@ -550,18 +581,25 @@ fn daemonize() -> Result<()> {
 }
 
 /// Re-launch as a detached process without --daemon, then exit the parent.
+///
+/// The new process must run with the key whose node ID was just printed.
+/// Left to itself it would make its own (a client, or a server started with
+/// --no-key-load or --no-key-save, generates a key), and the printed ID would
+/// name a node that does not exist. So the key travels in the environment of
+/// the new process; fork() on unix keeps it in memory.
 #[cfg(windows)]
-fn daemonize() -> Result<()> {
+fn daemonize(sk: &iroh::SecretKey) -> Result<()> {
     use std::os::windows::process::CommandExt;
 
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let exe = std::env::current_exe()?;
-    let args: Vec<String> = std::env::args()
+    let args: Vec<std::ffi::OsString> = std::env::args_os()
         .skip(1)
         .filter(|a| a != "--daemon")
         .collect();
+    let key_hex: String = sk.to_bytes().iter().map(|b| format!("{:02x}", b)).collect();
 
     // Like the unix version's /dev/null redirect: the detached child must not
     // hold the parent's stdout/stderr, or a caller capturing the output (e.g.
@@ -588,6 +626,7 @@ fn daemonize() -> Result<()> {
     }
     std::process::Command::new(exe)
         .args(&args)
+        .env(DAEMON_KEY_ENV, key_hex)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use anyhow::Result;
 use hickory_resolver::Resolver;
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, PublicKey};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio_rustls::TlsAcceptor;
@@ -239,6 +241,7 @@ where
     tokio::io::AsyncWriteExt::write_all(&mut quic, &buf).await?;
 
     // Bidirectional tunnel for the rest of the connection.
+    let mut stream = CountWrites { inner: stream, written: 0 };
     match tokio::io::copy_bidirectional(&mut stream, &mut quic).await {
         Ok((to_server, to_client)) => {
             info!(
@@ -251,12 +254,75 @@ where
         }
     }
 
+    // Not one byte came back: the node's web server is down or refused the
+    // connection, or the node itself went away (a stream can still be opened
+    // on a connection to a node that has just died, and then nothing happens
+    // until the connection times out). Without this the browser is left with
+    // an empty reply.
+    if stream.written == 0 {
+        warn!("client: no response from node {}", node_id.fmt_short());
+        send_error(
+            &mut stream.inner,
+            502,
+            "Bad Gateway: no response from the remote node or its web server\n",
+        )
+        .await;
+    }
+
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Passes everything through and counts the bytes written, which here are the
+/// bytes sent to the browser. A shutdown while that count is still zero means
+/// the node closed the stream without answering: it is refused with an error,
+/// which ends the tunnel at once and leaves the socket open for the error
+/// reply (`send_error` does the shutdown).
+struct CountWrites<S> {
+    inner: S,
+    written: u64,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountWrites<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountWrites<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &r {
+            self.written += *n as u64;
+        }
+        r
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.written == 0 {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "stream closed by the node without a response",
+            )));
+        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 /// Find the position of `\r\n\r\n` (end-of-headers). Returns the byte offset
 /// just past the `\r\n\r\n` (i.e. the start of the body).
@@ -368,7 +434,13 @@ fn get_host_header(headers: &[u8]) -> Option<&str> {
 }
 
 /// Write a minimal HTTP error response directly to the stream.
-async fn send_error<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, msg: &str) {
+///
+/// The sender may still be writing its request (a header block over the
+/// limit, a body). Closing a socket that holds unread input resets the
+/// connection, and the reply can be lost with it, so after the reply the
+/// write side is shut down and the rest of the input is read and dropped,
+/// for a short time, before the socket is closed.
+async fn send_error<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, status: u16, msg: &str) {
     let reason = match status {
         400 => "Bad Request",
         502 => "Bad Gateway",
@@ -381,7 +453,20 @@ async fn send_error<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, msg: &st
         msg.len(),
         msg,
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
+    if stream.write_all(resp.as_bytes()).await.is_err() {
+        return;
+    }
+    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut sink = [0u8; 8192];
+        loop {
+            match tokio::io::AsyncReadExt::read(stream, &mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
 }
 
 fn is_permission_error(e: &std::io::Error) -> bool {

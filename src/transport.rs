@@ -97,7 +97,37 @@ pub fn save_secret_key(key: &iroh::SecretKey, path: &str) -> anyhow::Result<()> 
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
+    // Windows: the file inherits the directory's access list, which usually
+    // lets other accounts read it.  Give the file's owner full control and
+    // then stop inheriting, so only the owner can read the key.  The grant
+    // goes first: if it fails, the inherited entries are left alone.
+    #[cfg(windows)]
+    {
+        restrict_to_owner(path);
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+fn restrict_to_owner(path: &str) {
+    use std::process::{Command, Stdio};
+    let run = |args: &[&str]| {
+        Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    // S-1-3-4 is "OWNER RIGHTS": whoever owns the file, here the account
+    // that just created it.  A well-known identity needs no name lookup
+    // (USERDOMAIN is not a usable account prefix in every session).
+    if run(&["/grant:r", "*S-1-3-4:F"]) {
+        let _ = run(&["/inheritance:r"]);
+    }
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
