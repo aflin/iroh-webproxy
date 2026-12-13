@@ -4,6 +4,14 @@ ARCH := $(shell uname -m)
 OS := $(shell uname -s)
 HAS_SWIFT := $(shell command -v swift >/dev/null 2>&1 && echo yes || echo no)
 
+# Native Windows (Git for Windows or MSYS2 shell, e.g. with mingw32-make):
+# programs end in .exe
+ifneq (,$(findstring MINGW,$(OS))$(findstring MSYS,$(OS)))
+  EXE := .exe
+else
+  EXE :=
+endif
+
 ifeq ($(ARCH),x86_64)
   MUSL_TARGET := x86_64-unknown-linux-musl
 else ifeq ($(ARCH),aarch64)
@@ -62,7 +70,7 @@ clean:
 	@if [ -d irohWebProxy ]; then $(MAKE) -C irohWebProxy clean; fi
 
 install: build
-	cp target/release/iroh-webproxy /usr/local/bin/
+	cp target/release/iroh-webproxy$(EXE) /usr/local/bin/
 
 install-static: static
 	cp target/$(MUSL_TARGET)/release/iroh-webproxy /usr/local/bin/
@@ -70,7 +78,7 @@ install-static: static
 install-rampart: build
 	@command -v rampart >/dev/null 2>&1 || { echo "Error: rampart is not installed or not in PATH"; exit 1; }
 	$(eval RAMPART_BIN := $(shell rampart -c "console.log(process.installPathBin)"))
-	cp target/release/iroh-webproxy "$(RAMPART_BIN)/"
+	cp target/release/iroh-webproxy$(EXE) "$(RAMPART_BIN)/"
 	@STATIC_BIN=$$(find target -path '*musl*/release/iroh-webproxy' -not -path '*/build/*' -type f 2>/dev/null | head -1); \
 	if [ -n "$$STATIC_BIN" ]; then \
 		cp "$$STATIC_BIN" "$(RAMPART_BIN)/iroh-webproxy-static"; \
